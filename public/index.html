@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>WebRTC Tryout</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@200..900&display=swap" rel="stylesheet">
+    <style>
+        body {
+            font-family: "Unbounded", sans-serif;
+            font-optical-sizing: auto;
+            font-style: normal;
+            background-color: #1e1e1e;
+            color: #ffffff;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+            padding: 20px;
+            box-sizing: border-box;
+        }
+        h1 {
+            font-size: 2.5rem;
+            margin-bottom: 20px;
+            text-align: center;
+            text-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
+        }
+        .video-container {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 20px;
+            justify-content: center;
+            margin-bottom: 20px;
+        }
+        .video-box {
+            padding: 15px;
+            border-radius: 10px;
+            text-align: center;
+        }
+        video {
+            width: 320px;
+            height: 240px;
+            border-radius: 8px;
+            border: 1px solid #4a90e2;
+            background-color: #000;
+        }
+        h3 {
+            margin: 10px 0;
+            font-size: 1.2rem;
+            color: #ffffff;
+        }
+        .button-container {
+            display: flex;
+            gap: 10px;
+        }
+        button {
+            font-family: "Unbounded", sans-serif;
+            font-optical-sizing: auto;
+            font-style: normal;
+            padding: 12px 24px;
+            font-size: 1rem;
+            font-weight: bold;
+            color: #fff;
+            background-color: #4a90e2;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            transition: background-color 0.3s, transform 0.2s;
+        }
+        button:hover:not(:disabled) {
+            background-color: #357abd;
+            transform: translateY(-2px);
+        }
+        button:disabled {
+            background-color: #555;
+            cursor: not-allowed;
+        }
+        @media (max-width: 720px) {
+            .video-container {
+                flex-direction: column;
+                align-items: center;
+            }
+            video {
+                width: 280px;
+                height: 210px;
+            }
+            h1 {
+                font-size: 2rem;
+            }
+        }
+    </style>
+</head>
+<body>
+<div class="video-container">
+    <div class="video-box">
+        <h3>Local Video, sending codec AV1</h3>
+        <video id="localVideo" autoplay muted></video>
+    </div>
+    <div class="video-box">
+        <h3>Remote Video, receiving codec H.264</h3>
+        <video id="remoteVideo" autoplay></video>
+    </div>
+</div>
+<div class="button-container">
+    <button id="startButton">Start</button>
+    <button id="endButton" disabled>End</button>
+</div>
+<h4 id="status"></h4>
+
+<script>
+    const localVideo = document.getElementById('localVideo');
+    const remoteVideo = document.getElementById('remoteVideo');
+    const startButton = document.getElementById('startButton');
+    const endButton = document.getElementById('endButton');
+    const status = document.getElementById('status');
+    status.innerHTML = 'Status : Waiting';
+
+    let stream = null;
+    let peerConnection = null;
+
+    // WebRTC configuration
+    const configuration = {
+        iceServers: [
+            { urls: 'stun:stun.l.google.com:19302' }
+        ]
+    };
+
+    startButton.addEventListener('click', async () => {
+        try {
+            // Get local video stream
+            const stream = await navigator.mediaDevices.getUserMedia({
+                video: {
+                    width: { exact: 320 },
+                    height: { exact: 180 }
+                },
+                audio: false
+            });
+
+            localVideo.srcObject = stream;
+
+            // Create peer connection
+            peerConnection = new RTCPeerConnection(configuration);
+
+            // Add send-only transceiver for local video stream
+            stream.getTracks().forEach(track => {
+                const transceiver = peerConnection.addTransceiver(track, {
+                    direction: 'sendonly'
+                });
+
+                // Apply codec preference: AV1 first, then H264
+                const codecs = RTCRtpSender.getCapabilities(track.kind).codecs;
+                const preferredOrder = ["video/AV1", "video/H264"];
+                const reordered = preferredOrder.flatMap(pref =>
+                    codecs.filter(c => c.mimeType.toLowerCase() === pref.toLowerCase())
+                );
+                const finalCodecs = [
+                    ...reordered,
+                    ...codecs.filter(c =>
+                        !preferredOrder.some(pref => pref.toLowerCase() === c.mimeType.toLowerCase())
+                    )
+                ];
+                if (finalCodecs.length > 0) {
+                    transceiver.setCodecPreferences(finalCodecs);
+                    console.log("Applied codec preferences:", finalCodecs.map(c => c.mimeType));
+                }
+            });
+
+            // Add receive-only transceiver for remote video
+            peerConnection.addTransceiver('video', { direction: 'recvonly' });
+
+            // Handle remote stream
+            peerConnection.ontrack = (event) => {
+                console.log('Received remote track:', event.track.kind);
+                remoteVideo.srcObject = event.streams[0];
+            };
+
+            // Handle ICE connection state changes
+            peerConnection.oniceconnectionstatechange = () => {
+                console.log('ICE connection state:', peerConnection.iceConnectionState);
+            };
+
+            peerConnection.onconnectionstatechange = () => {
+                if (peerConnection.connectionState === "connected") {
+                    status.innerHTML = 'Status : Connected';
+                }
+            };
+
+            // Create offer
+            const offer = await peerConnection.createOffer();
+            await peerConnection.setLocalDescription(offer);
+
+            // Send offer to server
+            const response = await fetch('/offer', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ sdp: offer.sdp })
+            });
+
+            if (!response.ok) {
+                throw new Error(`HTTP error! Status: ${response.status}`);
+            }
+
+            // Set remote description with answer
+            const answer = await response.json();
+            await peerConnection.setRemoteDescription({
+                type: 'answer',
+                sdp: answer.sdp
+            });
+
+            startButton.disabled = true;
+            endButton.disabled = false;
+        } catch (err) {
+            console.error('Error:', err);
+            alert('Error: ' + err.message);
+        }
+    });
+
+    endButton.addEventListener('click', () => {
+        if (stream) {
+            stream.getTracks().forEach(track => track.stop());
+            localVideo.srcObject = null;
+            stream = null;
+        }
+        if (peerConnection) {
+            peerConnection.close();
+            peerConnection = null;
+            remoteVideo.srcObject = null;
+        }
+        startButton.disabled = false;
+        endButton.disabled = true;
+        status.innerHTML = 'Status : Waiting';
+    });
+</script>
+</body>
+</html>
